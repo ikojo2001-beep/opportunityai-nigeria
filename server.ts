@@ -1,7 +1,7 @@
+import crypto from "crypto";
 import express, { NextFunction, Request, Response } from "express";
 import path from "path";
 import dotenv from "dotenv";
-import { createServer as createViteServer } from "vite";
 import {
   testLlamaConnection,
   LLAMA_MODEL,
@@ -30,12 +30,21 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const serverStartTime = Date.now();
+const MAX_BODY_BYTES = 512 * 1024;
 
 app.set("trust proxy", 1);
 
 export const ACTIVE_PROVIDER = getConfiguredActiveProvider();
 export const PRIMARY_LLAMA_MODEL = LLAMA_MODEL;
 export { PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODELS };
+
+function isProductionEnv(): boolean {
+  return (
+    process.env.NODE_ENV === "production" ||
+    process.env.VERCEL === "1" ||
+    Boolean(process.env.VERCEL_ENV)
+  );
+}
 
 interface ServerLog {
   id: string;
@@ -84,6 +93,21 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
+// Pre-check Content-Length and handle pre-parsed serverless bodies safely
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const contentLength = Number(req.headers["content-length"] || 0);
+  if (contentLength > MAX_BODY_BYTES) {
+    return res.status(413).setHeader("Content-Type", "application/json").json({
+      error: "Request payload exceeds the 512kb server limit.",
+      status: "error",
+    });
+  }
+  if (req.body !== undefined && !(req as any)._body) {
+    (req as any)._body = true;
+  }
+  next();
+});
+
 // Tight body size limit for JSON/form payloads
 app.use(express.json({ limit: "512kb" }));
 app.use(express.urlencoded({ extended: true, limit: "512kb" }));
@@ -99,6 +123,11 @@ function getStaticAllowedOrigins(): Set<string> {
 
   const envCandidates = [
     process.env.APP_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : undefined,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : undefined,
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",") : []),
   ];
 
@@ -128,7 +157,7 @@ function isOriginAllowed(origin: string, req: Request): boolean {
     return true;
   }
 
-  // Allow exact same-origin requests behind reverse proxy / preview host
+  // Allow exact same-origin requests behind reverse proxy / preview / Vercel host
   const forwardedHost = (req.get("x-forwarded-host") || req.get("host") || "").trim();
   if (forwardedHost) {
     const allowedProto = (req.get("x-forwarded-proto") || req.protocol || "https")
@@ -155,15 +184,15 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
 
   if (origin) {
     if (!isOriginAllowed(origin, req)) {
-      if (req.method === "OPTIONS") {
-        return res.status(403).json({ error: "Origin not allowed by CORS policy." });
-      }
       return res.status(403).json({ error: "Origin not allowed by CORS policy." });
     }
 
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, X-Diagnostics-Token"
+    );
   }
 
   if (req.method === "OPTIONS") {
@@ -172,6 +201,47 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
 
   next();
 });
+
+// Protect or disable sensitive diagnostic and provider-test endpoints in production
+function verifyDiagnosticsToken(req: Request): boolean {
+  const expected = process.env.DIAGNOSTICS_ACCESS_TOKEN?.trim();
+  if (!expected) return false;
+
+  const authHeader = req.get("authorization") || "";
+  const bearer = authHeader.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  const headerToken = (req.get("x-diagnostics-token") || "").trim();
+  const candidate = bearer || headerToken;
+  if (!candidate) return false;
+
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const candidateBuf = Buffer.from(candidate, "utf8");
+  if (expectedBuf.length !== candidateBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, candidateBuf);
+}
+
+function requireDiagnosticsAccess(req: Request, res: Response, next: NextFunction) {
+  if (!isProductionEnv()) {
+    return next();
+  }
+
+  if (!process.env.DIAGNOSTICS_ACCESS_TOKEN?.trim()) {
+    return res.status(403).json({
+      error: "Diagnostics and provider test endpoints are disabled in production.",
+    });
+  }
+
+  if (!verifyDiagnosticsToken(req)) {
+    return res.status(401).json({
+      error: "Unauthorized. Valid diagnostics credentials are required.",
+    });
+  }
+
+  return next();
+}
 
 // Simple sliding-window in-memory rate limiter for expensive AI endpoints
 function createAiRateLimiter(options: {
@@ -186,7 +256,6 @@ function createAiRateLimiter(options: {
     const cutoff = now - options.windowMs;
     const clientIp = req.ip || req.socket.remoteAddress || "unknown";
 
-    // Prevent unbounded map growth
     if (hits.size > 1000) {
       for (const [key, timestamps] of hits.entries()) {
         const active = timestamps.filter((ts) => ts > cutoff);
@@ -233,12 +302,23 @@ const diagnosticAiRateLimiter = createAiRateLimiter({
   endpointLabel: "AI diagnostics",
 });
 
-// 1. Health check endpoint
+// 1. Health check endpoint (minimal public surface in production)
 app.get("/api/health", (_req: Request, res: Response) => {
   const start = Date.now();
+  const currentActiveProvider = getConfiguredActiveProvider();
+
+  if (isProductionEnv()) {
+    res.json({
+      status: "ok",
+      app: "OpportunityAI Nigeria",
+      activeProvider: currentActiveProvider,
+      timestamp: new Date().toISOString(),
+    });
+    return;
+  }
+
   const uptimeSeconds = Math.floor((Date.now() - serverStartTime) / 1000);
   const memUsage = process.memoryUsage();
-  const currentActiveProvider = getConfiguredActiveProvider();
 
   const responseData = {
     status: "ok",
@@ -264,13 +344,37 @@ app.get("/api/health", (_req: Request, res: Response) => {
   res.json(responseData);
 });
 
-// 2. Diagnostics endpoint
-app.get("/api/diagnostics", (_req: Request, res: Response) => {
+// 2. Diagnostics endpoint (disabled or token-protected in production)
+app.get("/api/diagnostics", requireDiagnosticsAccess, (_req: Request, res: Response) => {
   const start = Date.now();
-  const uptimeSeconds = Math.floor((Date.now() - serverStartTime) / 1000);
   const hasLlamaKey = isLlamaKeyConfigured();
   const hasGeminiKey = isGeminiKeyConfigured();
   const currentActiveProvider = getConfiguredActiveProvider();
+
+  if (isProductionEnv()) {
+    res.json({
+      status: hasLlamaKey || hasGeminiKey ? "healthy" : "degraded",
+      timestamp: new Date().toISOString(),
+      environment: "production",
+      activeProvider: currentActiveProvider,
+      aiProviderName: currentActiveProvider === "gemini" ? "Google Gemini" : "Meta Llama",
+      llamaModel: PRIMARY_LLAMA_MODEL,
+      llamaConfigured: hasLlamaKey,
+      geminiConfigured: hasGeminiKey,
+      geminiModel: PRIMARY_GEMINI_MODEL,
+      primaryModel:
+        currentActiveProvider === "gemini" ? PRIMARY_GEMINI_MODEL : PRIMARY_LLAMA_MODEL,
+      fallbackModels: FALLBACK_GEMINI_MODELS,
+      lastSuccessfulProvider,
+      lastSuccessfulModel,
+      lastAnalysisTimestamp,
+      totalAnalysesRun,
+      recentApiLogs: [],
+    });
+    return;
+  }
+
+  const uptimeSeconds = Math.floor((Date.now() - serverStartTime) / 1000);
   const memUsage = process.memoryUsage();
 
   const diagnosticPayload = {
@@ -311,7 +415,7 @@ app.get("/api/diagnostics", (_req: Request, res: Response) => {
   res.json(diagnosticPayload);
 });
 
-// 3. Real Meta Llama live test endpoint (supports both GET and POST)
+// 3. Real Meta Llama live test endpoint (disabled or token-protected in production)
 const handleTestLlamaRequest = async (req: Request, res: Response) => {
   const start = Date.now();
   console.log(
@@ -341,9 +445,15 @@ const handleTestLlamaRequest = async (req: Request, res: Response) => {
         success: false,
         provider: "Meta Llama (Groq)",
         model: PRIMARY_LLAMA_MODEL,
-        response: "META_LLAMA_API_KEY environment variable is missing or empty.",
-        error: "META_LLAMA_API_KEY environment variable is missing or empty.",
-        hint: "Please set META_LLAMA_API_KEY in your server environment variables.",
+        response: isProductionEnv()
+          ? "Primary provider is not configured."
+          : "META_LLAMA_API_KEY environment variable is missing or empty.",
+        error: isProductionEnv()
+          ? "Primary provider is not configured."
+          : "META_LLAMA_API_KEY environment variable is missing or empty.",
+        ...(isProductionEnv()
+          ? {}
+          : { hint: "Please set META_LLAMA_API_KEY in your server environment variables." }),
         latencyMs: durationMs,
       });
       return;
@@ -403,23 +513,33 @@ const handleTestLlamaRequest = async (req: Request, res: Response) => {
       modelAttempted: PRIMARY_LLAMA_MODEL,
     });
 
+    const publicErr = isProductionEnv()
+      ? "Provider connection test failed."
+      : errMsg;
+
     res.status(502).json({
       success: false,
       provider: "Meta Llama (Groq)",
       model: PRIMARY_LLAMA_MODEL,
-      response: errMsg,
-      error: errMsg,
-      hint,
+      response: publicErr,
+      error: publicErr,
+      ...(isProductionEnv() ? {} : { hint }),
       latencyMs: durationMs,
     });
   }
 };
 
-app.all("/api/test-llama", diagnosticAiRateLimiter, handleTestLlamaRequest);
+app.all(
+  "/api/test-llama",
+  requireDiagnosticsAccess,
+  diagnosticAiRateLimiter,
+  handleTestLlamaRequest
+);
 
-// 4. Ping Gemini AI model (secondary diagnostic endpoint)
+// 4. Ping Gemini AI model (disabled or token-protected in production)
 app.post(
   "/api/diagnostics/ping-gemini",
+  requireDiagnosticsAccess,
   diagnosticAiRateLimiter,
   async (_req: Request, res: Response) => {
     const start = Date.now();
@@ -469,7 +589,7 @@ app.post(
         success: false,
         provider: "Google Gemini",
         model: PRIMARY_GEMINI_MODEL,
-        error: errMsg,
+        error: isProductionEnv() ? "Gemini connection test failed." : errMsg,
         latencyMs: durationMs,
       });
     }
@@ -521,11 +641,39 @@ app.post("/api/analyze", analyzeRateLimiter, async (req: Request, res: Response)
       providerAttempted: "Meta Llama (Groq)",
       modelAttempted: PRIMARY_LLAMA_MODEL,
     });
-    res.status(400).json({
-      error: "META_LLAMA_API_KEY is not configured in server environment variables.",
+    res.status(isProductionEnv() ? 503 : 400).json({
+      error: isProductionEnv()
+        ? "AI analysis service is temporarily unavailable."
+        : "META_LLAMA_API_KEY is not configured in server environment variables.",
       provider: "Meta Llama (Groq)",
       model: PRIMARY_LLAMA_MODEL,
-      hint: "Please provide a valid META_LLAMA_API_KEY with access to llama-3.3-70b-versatile to run real server-side inference.",
+      ...(isProductionEnv()
+        ? {}
+        : {
+            hint: "Please provide a valid META_LLAMA_API_KEY with access to llama-3.3-70b-versatile to run real server-side inference.",
+          }),
+    });
+    return;
+  }
+
+  if (targetProvider === "gemini" && !isGeminiKeyConfigured()) {
+    const durationMs = Date.now() - start;
+    recordLog({
+      endpoint: "/api/analyze",
+      method: "POST",
+      statusCode: 400,
+      durationMs,
+      status: "error",
+      message: "GEMINI_API_KEY is not configured.",
+      providerAttempted: "Google Gemini",
+      modelAttempted: PRIMARY_GEMINI_MODEL,
+    });
+    res.status(isProductionEnv() ? 503 : 400).json({
+      error: isProductionEnv()
+        ? "AI analysis service is temporarily unavailable."
+        : "GEMINI_API_KEY is not configured in server environment variables.",
+      provider: "Google Gemini",
+      model: PRIMARY_GEMINI_MODEL,
     });
     return;
   }
@@ -595,6 +743,8 @@ app.post("/api/analyze", analyzeRateLimiter, async (req: Request, res: Response)
     const attemptedModel =
       targetProvider === "gemini" ? PRIMARY_GEMINI_MODEL : PRIMARY_LLAMA_MODEL;
 
+    console.error(`[OpportunityAI Server] /api/analyze error (${attemptedModel}): ${errMsg}`);
+
     recordLog({
       endpoint: "/api/analyze",
       method: "POST",
@@ -608,15 +758,17 @@ app.post("/api/analyze", analyzeRateLimiter, async (req: Request, res: Response)
 
     const isModelNotFound =
       errMsg.includes("model_not_found") || errMsg.includes("does not exist");
-    const hint = isModelNotFound
+    const devHint = isModelNotFound
       ? "Your Groq API key is authenticated, but does not have access to llama-3.3-70b-versatile. Please enable model access in your Groq Console or update META_LLAMA_API_KEY."
       : "The AI inference engine returned an error. Verify server API key configuration and upstream provider availability.";
 
     res.status(503).json({
-      error: errMsg,
+      error: isProductionEnv()
+        ? "AI analysis service encountered an upstream error. Please try again later."
+        : errMsg,
       provider: attemptedProvider,
       model: attemptedModel,
-      hint,
+      ...(isProductionEnv() ? {} : { hint: devHint }),
     });
   }
 });
@@ -695,6 +847,8 @@ app.post("/api/analyze/chat", chatRateLimiter, async (req: Request, res: Respons
     const attemptedModel =
       targetProvider === "gemini" ? PRIMARY_GEMINI_MODEL : PRIMARY_LLAMA_MODEL;
 
+    console.error(`[OpportunityAI Server] /api/analyze/chat error (${attemptedModel}): ${errMsg}`);
+
     recordLog({
       endpoint: "/api/analyze/chat",
       method: "POST",
@@ -707,26 +861,34 @@ app.post("/api/analyze/chat", chatRateLimiter, async (req: Request, res: Respons
     });
 
     res.status(503).json({
-      error: errMsg,
+      error: isProductionEnv()
+        ? "AI proposal coach is temporarily unavailable. Please try again later."
+        : errMsg,
       provider: attemptedProvider,
       model: attemptedModel,
-      hint: "AI service encountered an error processing your chat question.",
+      ...(isProductionEnv()
+        ? {}
+        : { hint: "AI service encountered an error processing your chat question." }),
     });
   }
 });
 
 // Explicit 404 handler for any unhandled /api routes
-app.all("/api/*", (req: Request, res: Response) => {
+app.all(["/api", "/api/*"], (req: Request, res: Response) => {
   res.status(404).setHeader("Content-Type", "application/json").json({
     error: `API route ${req.method} ${req.path} not found on server.`,
-    availableEndpoints: [
-      "/api/health",
-      "/api/diagnostics",
-      "/api/test-llama",
-      "/api/diagnostics/ping-gemini",
-      "/api/analyze",
-      "/api/analyze/chat",
-    ],
+    ...(isProductionEnv()
+      ? {}
+      : {
+          availableEndpoints: [
+            "/api/health",
+            "/api/diagnostics",
+            "/api/test-llama",
+            "/api/diagnostics/ping-gemini",
+            "/api/analyze",
+            "/api/analyze/chat",
+          ],
+        }),
   });
 });
 
@@ -753,14 +915,15 @@ app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
   const safeMsg = sanitizeSecretText(err?.message || "Internal server error");
   console.error("[OpportunityAI Server Error]", safeMsg);
   res.status(500).setHeader("Content-Type", "application/json").json({
-    error: safeMsg,
+    error: isProductionEnv() ? "Internal server error." : safeMsg,
     status: "error",
   });
 });
 
-// Setup Vite middleware in dev or static files in production
+// Setup Vite middleware in local dev or static files in standalone Cloud Run / Node production
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -774,10 +937,11 @@ async function startServer() {
     });
   }
 
+  const activeProvider = getConfiguredActiveProvider();
   app.listen(PORT, "0.0.0.0", () => {
     console.log(
       `OpportunityAI Nigeria server running on http://0.0.0.0:${PORT} (Primary AI: ${
-        ACTIVE_PROVIDER === "gemini"
+        activeProvider === "gemini"
           ? `Google Gemini / ${PRIMARY_GEMINI_MODEL}`
           : `Meta Llama / ${PRIMARY_LLAMA_MODEL} via Groq`
       })`
@@ -785,4 +949,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export default app;

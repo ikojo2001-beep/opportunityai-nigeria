@@ -51,13 +51,21 @@ export const DiagnosticsPage: React.FC<DiagnosticsPageProps> = ({ onResetAllData
   } | null>(null);
 
   const [lastRefreshed, setLastRefreshed] = useState<string>("");
+  const [diagnosticsNotice, setDiagnosticsNotice] = useState<string | null>(null);
 
   const fetchDiagnostics = async () => {
     setIsLoading(true);
     try {
       const res = await fetch("/api/diagnostics");
-      if (res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        const body = await res.json().catch(() => ({}));
+        setDiagnosticsNotice(
+          body?.error || "System diagnostics and provider test endpoints are restricted in production."
+        );
+        setData(null);
+      } else if (res.ok) {
         const json = await res.json();
+        setDiagnosticsNotice(null);
         setData(json);
       }
     } catch (err) {
@@ -209,6 +217,17 @@ export const DiagnosticsPage: React.FC<DiagnosticsPageProps> = ({ onResetAllData
           </button>
         </div>
       </div>
+
+      {/* Production Restriction Notice */}
+      {diagnosticsNotice && (
+        <div className="bg-amber-950/70 border border-amber-700/70 text-amber-200 rounded-xl p-4 flex items-start gap-3 text-xs sm:text-sm">
+          <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold text-amber-300">Diagnostics Protected in Production</p>
+            <p className="text-stone-300 mt-0.5">{diagnosticsNotice}</p>
+          </div>
+        </div>
+      )}
 
       {/* Meta AI Engine Primary Status Banner */}
       <div className="bg-gradient-to-r from-emerald-950/80 via-stone-900 to-stone-900 border border-emerald-700/60 rounded-2xl p-6 space-y-4 shadow-xl shadow-emerald-950/20">

@@ -34,7 +34,7 @@ export interface RoutedChatOutcome {
 }
 
 export function getConfiguredActiveProvider(): AiProviderId {
-  return process.env.AI_PROVIDER === "gemini" ? "gemini" : "llama";
+  return process.env.AI_PROVIDER?.trim().toLowerCase() === "gemini" ? "gemini" : "llama";
 }
 
 export function isLlamaKeyConfigured(): boolean {
