@@ -1,0 +1,7 @@
+{
+  "name": "OpportunityAI Nigeria",
+  "description": "AI-powered opportunity matchmaking, tender analysis, and grant eligibility platform tailored for Nigerian youths, entrepreneurs, and MSMEs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+
